@@ -6,7 +6,7 @@
 # Update with: pip install -U <package>, run the test suite and
 # `manage.py check --deploy`, then change the pin here. Dependabot opens PRs,
 # and CI runs pip-audit against the environment installed from this file.
-django==5.2.19
+django==5.2.20
 django-recaptcha==4.1.0
 django-ratelimit==4.1.0
 Pillow==13.0.0
