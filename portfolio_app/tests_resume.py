@@ -23,6 +23,7 @@ from datetime import date
 from unittest import mock, skipUnless
 
 from django.core.cache import cache
+from django.core.files.base import ContentFile
 from django.conf import settings
 from django.test import TestCase, override_settings
 from django.urls import reverse
@@ -1166,3 +1167,118 @@ class ResumeSecurityTests(TestCase):
         source = resume_latex.build_latex_source(options)
         self.assertIn(r'\end{document}', source)
         self.assertEqual(source.count(r'\end{document}'), 1)
+
+
+# ---------------------------------------------------------------------------
+# The uploaded CV
+# ---------------------------------------------------------------------------
+@override_settings(CACHES=LOCMEM)
+class UploadedCvTests(TestCase):
+    """A written CV is served instead of compiling one per request.
+
+    This is the difference between a file read and a ~20s LaTeX compile on the
+    production server, holding the site's single worker. It also exists because
+    an ATS-friendly CV is written, not generated from database fields.
+    """
+
+    def setUp(self):
+        cache.clear()
+        Skill.objects.all().delete()
+        self.profile = make_profile()
+        self.url = reverse('resume_download')
+
+    def attach(self, name='resumes/cv.pdf', content=b'%PDF-1.7 uploaded'):
+        """Store a CV on the profile, the way an admin upload would."""
+        self.profile.resume_en.save(name.split('/')[-1], ContentFile(content), save=False)
+        self.profile.save()
+
+    def test_the_uploaded_file_is_served(self):
+        self.attach(content=b'%PDF-1.7 the-real-cv')
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response['Content-Type'], 'application/pdf')
+        body = b''.join(response.streaming_content)
+        self.assertEqual(body, b'%PDF-1.7 the-real-cv')
+
+    def test_nothing_is_compiled_when_a_file_exists(self):
+        # The whole point: no LaTeX run on the request path.
+        self.attach()
+        with mock.patch.object(resume_latex, 'generate_pdf') as generate:
+            self.client.get(self.url)
+        generate.assert_not_called()
+
+    def test_the_download_is_an_attachment(self):
+        self.attach()
+        response = self.client.get(self.url)
+        self.assertIn('attachment', response['Content-Disposition'])
+        self.assertIn('.pdf', response['Content-Disposition'])
+
+    def test_it_falls_back_to_generating_when_no_file_is_uploaded(self):
+        with mock.patch.object(
+            resume_latex, 'generate_pdf', return_value=compiled(b'%PDF-1.5 generated'),
+        ) as generate:
+            response = self.client.get(self.url)
+
+        generate.assert_called_once()
+        self.assertEqual(response.content, b'%PDF-1.5 generated')
+
+    def test_a_missing_file_falls_back_instead_of_failing(self):
+        # The database can name a file that is not on disk (a restore that missed
+        # media/, or a prune). That must not be a 500.
+        self.attach()
+        path = self.profile.resume_en.path
+        import os
+        os.remove(path)
+
+        with mock.patch.object(
+            resume_latex, 'generate_pdf', return_value=compiled(b'%PDF-1.5 fallback'),
+        ):
+            with self.assertLogs('portfolio_app.views', level='WARNING'):
+                response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content, b'%PDF-1.5 fallback')
+
+    def test_no_profile_at_all_still_falls_back(self):
+        Profile.objects.all().delete()
+        with mock.patch.object(
+            resume_latex, 'generate_pdf', return_value=compiled(),
+        ):
+            response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200)
+
+    def test_the_resume_page_offers_the_button_without_a_latex_engine(self):
+        # Once a CV is uploaded the engine is irrelevant: the button must show
+        # even on a machine that cannot compile anything.
+        self.attach()
+        with mock.patch.object(resume_latex, 'engine_available', return_value=False):
+            response = self.client.get(reverse('resume'))
+
+        self.assertContains(response, self.url)
+        self.assertContains(response, 'Download CV')
+
+    def test_the_resume_page_knows_the_cv_is_uploaded(self):
+        self.attach()
+        response = self.client.get(reverse('resume'))
+        self.assertTrue(response.context['cv_is_uploaded'])
+
+    def test_the_generator_link_is_hidden_once_a_cv_is_uploaded(self):
+        # Two buttons that produce different CVs is worse than one that works.
+        self.attach()
+        response = self.client.get(reverse('resume'))
+        self.assertNotContains(response, reverse('resume_generator'))
+
+    def test_the_generator_link_is_shown_when_the_cv_is_generated(self):
+        with mock.patch.object(resume_latex, 'engine_available', return_value=True):
+            response = self.client.get(reverse('resume'))
+
+        self.assertFalse(response.context['cv_is_uploaded'])
+        self.assertContains(response, reverse('resume_generator'))
+
+    def test_a_download_of_an_uploaded_cv_is_not_a_page_view(self):
+        self.attach()
+        before = PageView.objects.count()
+        self.client.get(self.url)
+        self.assertEqual(PageView.objects.count(), before)

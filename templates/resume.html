@@ -28,8 +28,16 @@
             </div>
 
             {% if can_generate_cv %}
-            <!-- The CV is rendered from this page's own content when it is
-                 requested, so there is no uploaded file to link to. -->
+            {% comment %}
+            The CV is an uploaded file (Profile.resume_en), so this is a plain
+            download rather than a per-request build. When no file is uploaded,
+            the same URL falls back to generating one from this page's content.
+
+            The "customize" link is only shown in that fallback case: once a
+            curated CV is uploaded, the generator would produce a *different*
+            document, and two buttons that give different CVs is worse than one
+            that just works.
+            {% endcomment %}
             <div class="mt-1 text-center md:text-left flex flex-wrap items-center gap-3">
                 <a href="{% url 'resume_download' %}"
                 class='btn-primary bg-emphasis hover:bg-opacity-90 text-inverse px-4 py-2 rounded-md inline-flex items-center'>
@@ -38,10 +46,12 @@
                     </svg>
                     Download CV (PDF)
                 </a>
+                {% if not cv_is_uploaded %}
                 <a href="{% url 'resume_generator' %}"
                 class='text-sm underline text-accent hover:text-inverse transition-colors'>
                     Customize which content it includes
                 </a>
+                {% endif %}
             </div>
             {% endif %}
         </header>

@@ -8,7 +8,7 @@ from django.conf import settings
 from django.db import connection
 from django.db.models import Count, Prefetch
 from django.db.models.functions import TruncDate
-from django.http import HttpResponse, JsonResponse
+from django.http import FileResponse, HttpResponse, JsonResponse
 from django.shortcuts import render, redirect
 from django.utils import timezone
 from django_ratelimit.decorators import ratelimit
@@ -326,15 +326,21 @@ def resume_view(req):
     skills = Skill.objects.filter(is_published=True, parent__isnull=True)
     certificates = Certificate.objects.all()
 
+    # The download is offered when there is something to serve: an uploaded CV,
+    # or failing that a machine that can build one. Presenting a button that
+    # returns an error is worse than not presenting it.
+    has_stored_cv = _stored_cv(profile) is not None
+
     return render(req, 'resume.html', {
         'profile': profile,
         'educations': educations,
         'experiences': work_experiences,
         'skills': skills,
         'certificates': certificates,
-        # The download link is only offered when this machine can actually
-        # build a PDF, rather than presenting a button that returns an error.
-        'can_generate_cv': resume_latex.engine_available(),
+        'can_generate_cv': has_stored_cv or resume_latex.engine_available(),
+        # Which of the two the button will do, so the page can describe it
+        # honestly ("the CV below" vs "tailored from this page").
+        'cv_is_uploaded': has_stored_cv,
     })
 
 
@@ -393,19 +399,53 @@ def resume_generator_view(req):
     })
 
 
+def _stored_cv(profile):
+    """The uploaded CV file to serve, or None.
+
+    ``Profile.resume_en`` is the CV a visitor downloads. ``storage.exists`` is
+    checked rather than just the field: the database can name a file that was
+    removed from disk (a restore that missed ``media/``, or a prune), and a
+    download button that 500s is worse than one that falls back.
+    """
+    if profile is None or not profile.resume_en:
+        return None
+    field = profile.resume_en
+    if not field.storage.exists(field.name):
+        logger.warning('Profile.resume_en names a missing file: %s', field.name)
+        return None
+    return field
+
+
 @ratelimit(key='ip', rate='10/h', method='GET', block=False)
 def resume_download_view(req):
-    """Build the CV from the site's content and send it as a PDF download.
+    """Send the CV as a PDF download.
 
-    Nothing is stored: the PDF is rendered and compiled on demand and kept in
-    the cache, so the file a visitor gets always matches the site. See
-    portfolio_app/resume_latex.py for the generation and caching.
+    The CV is an **uploaded file** (``Profile.resume_en``), not something built
+    per request. Serving it is a file read, which matters on the production
+    server: the generated CV used to cost a ~20s LaTeX compile the first time
+    after any content change, holding the site's only worker. A written CV also
+    lets the layout be tuned for an ATS, which a document rendered from database
+    fields cannot be.
 
-    Repeated downloads are cache hits and nearly free, but a request that finds
-    the cache cold starts a ~20s compile on the site's only worker, so the
-    endpoint is limited too (the browser's own caching keeps normal use well
-    below this).
+    If no file is uploaded, this falls back to generating one from the site's
+    content (see portfolio_app/resume_latex.py), so the button still works on a
+    fresh installation or if the upload is ever removed. That fallback is what
+    the rate limit protects: a stored file is just a read.
     """
+    profile = Profile.objects.first()
+    stored = _stored_cv(profile)
+
+    if stored is not None:
+        # FileResponse streams it, so the size is irrelevant here even though the
+        # current file is small.
+        response = FileResponse(stored.open('rb'), content_type='application/pdf')
+        response['Content-Disposition'] = resume_latex.content_disposition()
+        # The URL is stable while the content is not, so a short private window
+        # is the right compromise: a replaced CV appears within minutes without
+        # re-downloading the file on every visit.
+        response['Cache-Control'] = 'private, max-age=300'
+        return response
+
     if getattr(req, 'limited', False):
         return HttpResponse(
             'Too many downloads. Please try again in a few minutes.',
